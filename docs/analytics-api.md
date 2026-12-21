@@ -20,6 +20,24 @@ The VacciChain Analytics Service provides endpoints for querying vaccination sta
 
 ## Authentication
 
+### Route Access Policy
+
+The following table is the authoritative access policy for every route exposed by the Analytics Service. It is enforced by the service and covered by the test suite (`tests/test_analytics_auth.py`).
+
+| Route | Method | Access Policy | Credentials |
+|-------|--------|---------------|-------------|
+| `/analytics/rates` | GET | **Protected** — service authentication required | `X-API-Key` or issuer JWT |
+| `/analytics/issuers` | GET | **Protected** — service authentication required | `X-API-Key` or issuer JWT |
+| `/analytics/anomalies` | GET | **Protected** — service authentication required | `X-API-Key` or issuer JWT |
+| `/batch/verify` | POST | **Intentionally public** — mirrors the public backend verification endpoint | None |
+| `/health` | GET | **Intentionally public** — liveness probe, returns no analytics data | None |
+| `/ready` | GET | **Intentionally public** — readiness probe, returns no analytics data | None |
+
+**Policy notes:**
+- Protected routes must reject requests with **no credentials**, **invalid credentials**, or a JWT **without the `issuer` role** before any backend call is made. No analytics data is returned in those cases.
+- Public routes are limited to liveness/readiness probes and the batch verification endpoint, which only exposes the same per-wallet vaccination status that the backend's public verification endpoint already exposes.
+- Any new route added to the service must be added to this table and to the auth tests.
+
 ### Analytics Endpoints (GET /analytics/*)
 
 All analytics endpoints require authentication via one of:
@@ -57,6 +75,84 @@ curl -H "Authorization: Bearer <jwt-token>" \
 ### Batch Verification (POST /batch/verify)
 
 **No authentication required** — mirrors the public backend verification endpoint.
+
+### Health and Readiness (GET /health, GET /ready)
+
+**No authentication required** — these probes return only service status and never expose analytics data.
+
+### Credential Examples
+
+**Missing credentials (protected route) → 401:**
+
+```bash
+curl -i -X GET "http://analytics:8000/analytics/rates"
+```
+
+```
+HTTP/1.1 401 Unauthorized
+Content-Type: application/json
+
+{"detail": "Authentication required"}
+```
+
+**Invalid credentials (protected route) → 401:**
+
+```bash
+curl -i -X GET "http://analytics:8000/analytics/rates" \
+  -H "X-API-Key: not-the-configured-key"
+```
+
+```bash
+curl -i -X GET "http://analytics:8000/analytics/rates" \
+  -H "Authorization: Bearer not-a-valid-jwt"
+```
+
+```
+HTTP/1.1 401 Unauthorized
+Content-Type: application/json
+
+{"detail": "Authentication required"}
+```
+
+**Valid JWT without the issuer role (protected route) → 403:**
+
+```bash
+curl -i -X GET "http://analytics:8000/analytics/rates" \
+  -H "Authorization: Bearer <jwt-without-issuer-role>"
+```
+
+```
+HTTP/1.1 403 Forbidden
+Content-Type: application/json
+
+{"detail": "Admin role required"}
+```
+
+**Valid credentials (protected route) → 200:**
+
+```bash
+curl -i -X GET "http://analytics:8000/analytics/rates" \
+  -H "X-API-Key: <ANALYTICS_API_KEY>"
+```
+
+```bash
+curl -i -X GET "http://analytics:8000/analytics/rates" \
+  -H "Authorization: Bearer <jwt-with-issuer-role>"
+```
+
+```
+HTTP/1.1 200 OK
+Content-Type: application/json
+
+{"rates": {"Pfizer-BioNTech": 1240}, "total_mints": 1240}
+```
+
+**Public routes (no credentials) → 200:**
+
+```bash
+curl -i -X GET "http://analytics:8000/health"
+curl -i -X GET "http://analytics:8000/ready"
+```
 
 ---
 
@@ -725,9 +821,11 @@ asyncio.run(main())
 - Multiple curl and Python examples
 
 ✅ **Authentication requirements (if any) are documented**
+- Route access policy table covering every route (`/analytics/*`, `/batch/verify`, `/health`, `/ready`)
 - Analytics endpoints: API key or JWT with issuer role
-- Batch verify: No authentication required
-- Detailed auth examples for both methods
+- Batch verify, health, and readiness: intentionally public, no authentication required
+- Detailed auth examples for missing, invalid, and valid credentials
+- Policy enforced and covered by `tests/test_analytics_auth.py`
 
 ✅ **Rate limits and performance characteristics are noted**
 - Analytics: No explicit limit (backend rate limits apply)

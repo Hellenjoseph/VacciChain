@@ -1,5 +1,14 @@
 // Centralized wallet address fixtures for backend tests.
-// All addresses are valid 56-char Stellar public keys (G...).
+//
+// SYNTHETIC TEST DATA ONLY — DO NOT USE REAL PATIENT INFORMATION.
+// Every value in this file is deterministic, test-only data generated for
+// automated tests. Never replace these with real wallet addresses, real
+// patient identifiers, or production credentials. See
+// backend/tests/fixtures/README.md for the privacy and cleanup rules.
+//
+// All public keys below are valid 56-char Stellar public keys (G...) derived
+// from throwaway test seeds. No secret keys (S...) are stored here, and none
+// may ever be added.
 
 module.exports = {
   // Happy path: a standard patient wallet

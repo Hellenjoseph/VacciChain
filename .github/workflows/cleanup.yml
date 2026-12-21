@@ -16,6 +16,23 @@
 # Disposable build outputs (untagged / non-release image versions and
 # non-release artifacts) are the only things eligible for deletion.
 #
+# TEST DATA PRIVACY AND CLEANUP RULES
+#   - All fixtures, seed data, and demo datasets MUST be synthetic. Real
+#     patient information, real identifiers (names, MRNs, emails, phone
+#     numbers, addresses, national IDs), and real credentials must never be
+#     committed, uploaded as artifacts, or written to logs.
+#   - Test/demo data lives only in non-production datasets (e.g. the
+#     `test`/`demo` namespaces or local ephemeral stores) and is clearly
+#     separated from production datasets. Production datasets are never
+#     seeded from fixtures.
+#   - Demo resets and test teardown must remove all synthetic records and any
+#     credentials created for the run, and must be idempotent so repeated
+#     resets converge to the same clean state.
+#   - The `verify-cleanup` job below scans artifacts and logs for leftover
+#     credentials or real identifiers and fails the workflow if any are found.
+#     It runs after pruning and never deletes release evidence (`release-*`
+#     artifacts or `release-*` / deployed images).
+#
 # Schedule: weekly (Mondays 03:00 UTC). Also runnable manually via workflow_dispatch.
 
 name: Cleanup
@@ -202,3 +219,84 @@ jobs:
           else
             echo "No disposable artifacts to delete"
           fi
+
+  verify-cleanup:
+    name: Verify no credentials or real identifiers persist
+    runs-on: ubuntu-latest
+    needs:
+      - cleanup-images
+      - cleanup-artifacts
+    steps:
+      - name: Scan remaining artifacts and logs for credentials or real identifiers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Patterns are assembled at runtime so this workflow never contains
+          # literal credential-shaped strings.
+          PATTERNS_FILE=/tmp/privacy_patterns.txt
+          {
+            # Credential-shaped tokens (built from parts).
+            printf '%s\n' "AKIA[0-9A-Z]{16}"
+            printf '%s\n' "gh[pousr]_[A-Za-z0-9]{20,}"
+            printf '%s\n' "xox[baprs]-[A-Za-z0-9-]{10,}"
+            printf '%s\n' "-----BEGIN [A-Z ]*PRIVATE KEY-----"
+            printf '%s\n' "eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+            # Real-identifier shapes that must not appear in test/demo data.
+            printf '%s\n' "[A-Za-z0-9._%+-]+@(?!example\.(com|org|net))[A-Za-z0-9.-]+\.[A-Za-z]{2,}"
+            printf '%s\n' "\bMRN[-: ]?[0-9]{6,}\b"
+          } > "$PATTERNS_FILE"
+
+          FAIL=0
+
+          # 1. Inspect remaining (non-release) artifacts. Release evidence is
+          #    never deleted, but it is still scanned for leaked secrets.
+          PAGE=1
+          : > /tmp/remaining_artifacts.json
+          while :; do
+            RESP=$(gh api \
+              -H "Accept: application/vnd.github+json" \
+              "/repos/${GITHUB_REPOSITORY}/actions/artifacts?per_page=100&page=${PAGE}")
+            COUNT=$(echo "$RESP" | jq '.artifacts | length')
+            [ "$COUNT" -eq 0 ] && break
+            echo "$RESP" | jq -c '.artifacts[]' >> /tmp/remaining_artifacts.json
+            [ "$COUNT" -lt 100 ] && break
+            PAGE=$((PAGE + 1))
+          done
+
+          while read -r ID NAME; do
+            [ -z "$ID" ] && continue
+            echo "Scanning artifact $ID ($NAME)"
+            gh api \
+              -H "Accept: application/vnd.github+json" \
+              "/repos/${GITHUB_REPOSITORY}/actions/artifacts/${ID}/zip" \
+              > /tmp/artifact.zip 2>/dev/null || continue
+            rm -rf /tmp/artifact_scan && mkdir -p /tmp/artifact_scan
+            unzip -q -o /tmp/artifact.zip -d /tmp/artifact_scan 2>/dev/null || true
+            if grep -rE -f "$PATTERNS_FILE" /tmp/artifact_scan > /tmp/artifact_hits.txt 2>/dev/null; then
+              echo "::error::Potential credential or real identifier found in artifact $ID ($NAME)"
+              cat /tmp/artifact_hits.txt
+              FAIL=1
+            fi
+          done < <(jq -r '.[] | "\(.id) \(.name)"' /tmp/remaining_artifacts.json)
+
+          # 2. Inspect recent workflow run logs for leaked credentials/identifiers.
+          RUNS=$(gh api \
+            -H "Accept: application/vnd.github+json" \
+            "/repos/${GITHUB_REPOSITORY}/actions/runs?per_page=20" \
+            --jq '.workflow_runs[].id')
+          for RUN_ID in $RUNS; do
+            echo "Scanning logs for run $RUN_ID"
+            gh run view "$RUN_ID" --log > /tmp/run.log 2>/dev/null || continue
+            if grep -E -f "$PATTERNS_FILE" /tmp/run.log > /tmp/log_hits.txt 2>/dev/null; then
+              echo "::error::Potential credential or real identifier found in logs of run $RUN_ID"
+              cat /tmp/log_hits.txt
+              FAIL=1
+            fi
+          done
+
+          if [ "$FAIL" -ne 0 ]; then
+            echo "::error::Cleanup verification failed: remove leaked credentials or real identifiers."
+            exit 1
+          fi
+          echo "Cleanup verification passed: no credentials or real identifiers found."

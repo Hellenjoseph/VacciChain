@@ -1,5 +1,15 @@
 // Centralized API response fixtures for backend tests.
 // Mirrors the shapes returned by the Express routes.
+//
+// Synthetic-data policy (see docs/testing/test-data-policy.md):
+// - Every value in this file is fabricated test data. No real patient
+//   information, credentials, wallet keys, or production identifiers may be
+//   added here.
+// - Tokens, wallet addresses, and transaction hashes are obvious placeholders
+//   (e.g. "test-...", repeated hex) so they can never be mistaken for, or
+//   collide with, production values.
+// - These fixtures are only loaded by the test suite and are never imported by
+//   application code, keeping them separated from production datasets.
 
 const { PATIENT_WALLET, ISSUER_WALLET } = require('./wallets');
 
@@ -11,8 +21,9 @@ module.exports = {
   },
 
   // Happy path: successful auth/verify response
+  // Token is a non-JWT placeholder; tests must never assert on a real token shape.
   AUTH_VERIFY_SUCCESS: {
-    token: 'eyJhbGciOiJIUzI1NiJ9.test.signature',
+    token: 'test-session-token-placeholder',
     wallet: PATIENT_WALLET,
     role: 'patient',
   },
@@ -32,10 +43,11 @@ module.exports = {
   },
 
   // Happy path: successful vaccination issue response
+  // tx_hash is a synthetic repeated-hex placeholder, not a real transaction.
   ISSUE_SUCCESS: {
     success: true,
-    token_id: 'token-001',
-    tx_hash: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2',
+    token_id: 'test-token-001',
+    tx_hash: '0'.repeat(64),
   },
 
   // Happy path: issuer activity from analytics service

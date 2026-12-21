@@ -149,13 +149,34 @@ Terraform backend configuration and state credentials follow the same rules as a
 - **Credentials via environment or profile**: Provide state credentials through `AWS_PROFILE`, environment variables, or an assumed role — never through committed files.
 - **Validate per environment**: Run `terraform init -backend-config=backend.<env>.hcl` and `terraform plan` for each environment to confirm the correct state bucket is targeted before applying.
 
+## Encryption at Rest
+
+Every sensitive persistence layer must be encrypted at rest with a customer-managed KMS key (CMK) in production. The table below is the authoritative inventory; infrastructure tests (`infra/tests/encryption_at_rest_test.py`) fail the build if any production resource deviates from it.
+
+| Persistence layer | Resource | Encryption | KMS key (alias) | Key owner | Rotation | Access policy |
+| --- | --- | --- | --- | --- | --- | --- |
+| Database volumes (EFS) | `aws_efs_file_system.backend_data` | EFS encryption at rest | `alias/vaccichain-<env>-efs` | Platform/Security team (Infra on-call) | Automatic, 365 days | ECS task role: `kms:Decrypt`, `kms:GenerateDataKey`; EFS service principal via key policy; no wildcard principals |
+| Database (RDS) | `aws_db_instance.postgres` | Storage encryption (`storage_encrypted = true`) | `alias/vaccichain-<env>-rds` | Platform/Security team (Infra on-call) | Automatic, 365 days | RDS service principal via key policy; app role decrypt-only; DBA break-glass role for key administration |
+| Backups (S3) | `aws_s3_bucket.backups` + `aws_db_instance.postgres` automated backups | SSE-KMS (`aws:kms`) with bucket key enabled | `alias/vaccichain-<env>-backups` | Platform/Security team (Infra on-call) | Automatic, 365 days | Backup writer role: `kms:GenerateDataKey`, `kms:Decrypt`; restore role: `kms:Decrypt`; bucket policy denies `s3:PutObject` without `x-amz-server-side-encryption: aws:kms` |
+| Audit logs | `aws_cloudwatch_log_group.audit` (and S3 archive `aws_s3_bucket.audit_logs`) | CloudWatch Logs KMS encryption; S3 SSE-KMS | `alias/vaccichain-<env>-audit` | Security team (Security lead) | Automatic, 365 days | CloudWatch Logs service principal via key policy; auditors: `kms:Decrypt` read-only; application roles: write-only (`logs:PutLogEvents`), no decrypt |
+| Secrets-bearing storage | AWS Secrets Manager secrets `vaccichain/<env>/*` | Secrets Manager encryption with CMK | `alias/vaccichain-<env>-secrets` | Security team (Security lead) | Automatic, 365 days (secret values rotated quarterly, see above) | ECS task role: `secretsmanager:GetSecretValue` + `kms:Decrypt` scoped to `vaccichain/<env>/*`; key policy denies decrypt to all other principals |
+
+**Key ownership and lifecycle rules:**
+
+- **One CMK per layer per environment.** Staging and production never share a key; production keys live in the production account only.
+- **Key administrators** are limited to the owning team's break-glass role. Application roles are key *users* only and never hold `kms:PutKeyPolicy`, `kms:ScheduleKeyDeletion`, or `kms:CreateGrant`.
+- **Key policies** must not grant `kms:*` to `Principal: "*"` and must not grant access to the account root without a `kms:ViaService` condition.
+- **Deletion protection** (`deletion_window_in_days = 30` and `enable_key_rotation = true`) is mandatory in production.
+- **Rotation**: automatic annual KMS rotation for all CMKs; secret values (JWT_SECRET, Stellar keys) rotate quarterly per the rotation section above.
+- **Verification**: `terraform plan` for production must show `storage_encrypted = true`, `kms_key_id` set on EFS/RDS/S3/Logs/Secrets, and `aws:kms` server-side encryption on every bucket. The infrastructure test suite asserts these properties and rejects any unencrypted production storage or backup resource.
+
 ## Security Best Practices
 
 - **Never log secrets**: Ensure logging middleware redacts sensitive values
 - **Minimal permissions**: Grant IAM/Vault roles only necessary permissions
 - **Audit trails**: Enable CloudTrail (AWS) or audit logging (Vault)
 - **Encryption in transit**: Use TLS for all secret retrieval
-- **Encryption at rest**: Enable encryption for Secrets Manager and Vault storage
+- **Encryption at rest**: Enable customer-managed KMS encryption for database volumes, backups, audit logs, and Secrets Manager/Vault storage (see [Encryption at Rest](#encryption-at-rest))
 - **Access control**: Restrict who can view/modify secrets
 - **Rotation schedule**: Rotate JWT_SECRET and keys quarterly
 

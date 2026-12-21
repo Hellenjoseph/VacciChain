@@ -1,5 +1,14 @@
 // Centralized API response fixtures for frontend tests.
 // Mirrors the shapes returned by the backend and analytics service.
+//
+// Synthetic-data policy (Backlog #182):
+// - Every value in this file is fabricated test data. Do not paste real
+//   patient information, real wallet addresses, real transaction hashes,
+//   or any credentials (keys, tokens, secrets) into these fixtures.
+// - Wallet addresses and transaction hashes must be obviously synthetic
+//   placeholders (see ./wallets.js and the token/tx values below).
+// - Fixtures are test-only and must never be imported by production code;
+//   they are reset/cleaned up with the rest of the test suite.
 
 import { PATIENT_WALLET, ISSUER_WALLET } from './wallets';
 import { RECORDS_LIST } from './vaccinationRecords';
@@ -55,8 +64,9 @@ export const ANALYTICS_ANOMALIES_HIGH = {
 };
 
 // Happy path: successful vaccination issue response
+// token_id and tx_hash are synthetic placeholders, not real identifiers.
 export const ISSUE_SUCCESS = {
   success: true,
-  token_id: 'token-001',
-  tx_hash: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2',
+  token_id: 'synthetic-token-001',
+  tx_hash: 'synthetic-tx-hash-0000000000000000000000000000000000000000000000000000000000000001',
 };

@@ -1,9 +1,9 @@
 # VacciChain Threat Model
 
-**Version:** 1.0  
+**Version:** 1.3  
 **Date:** 2026-04-28  
 **Status:** Active — must be reviewed and updated before mainnet launch  
-**Scope:** Soroban smart contract, Node.js backend API, React frontend, Python analytics service
+**Scope:** Soroban smart contract, Node.js backend API, React frontend, Python analytics service, Soroban RPC / Horizon providers, backend database, CI/CD pipeline, AWS hosting environment
 
 ---
 
@@ -37,6 +37,11 @@
 | Malicious verifier | Valid API key | Bulk harvest patient vaccination status |
 | Supply-chain attacker | npm / pip / cargo dependency | Inject malicious code into build artifacts |
 | Insider (healthcare provider) | Physical access to issuer credentials | Mint records for unvaccinated patients |
+| Malicious RPC provider | Sees all submitted transactions; can withhold, reorder, or censor | Censor writes, front-run, infer patient activity |
+| Cloud/AWS attacker | Misconfigured IAM, exposed metadata service, leaked CI credentials | Pivot to secrets manager, exfiltrate DB, tamper with deployments |
+| CI/CD attacker | Pull request, dependency, or workflow file | Inject code into release artifacts, exfiltrate deploy secrets |
+| Malicious database reader | Filesystem or backup access to SQLite DB | Harvest wallet addresses, API keys, audit history |
+=======
 
 ---
 
@@ -74,6 +79,21 @@
 ```
 
 Key boundary: **on-chain vs. off-chain**. The contract is the source of truth. The backend is a convenience layer — it can be compromised without forging on-chain records, but it can mint fraudulent records if `ISSUER_SECRET_KEY` is leaked.
+
+### 3.1 Boundary Inventory
+
+Every trust boundary in scope is listed below with a pointer to the section that documents its assets, actors, abuse cases, mitigations, and residual risks.
+
+| # | Boundary | Trust level | Primary assets at risk | Detailed analysis |
+|---|---|---|---|---|
+| TB-1 | Browser / Freighter wallet ↔ Frontend | Untrusted client | JWT, wallet signatures, patient identity | §4.3, §4.8 |
+| TB-2 | Frontend / verifiers ↔ Backend API | Semi-trusted perimeter | `JWT_SECRET`, `ISSUER_SECRET_KEY`, `ADMIN_SECRET_KEY`, verifier API keys | §4.2, §4.8 |
+| TB-3 | Backend ↔ Soroban RPC / Horizon provider | Third-party dependency | Transaction integrity, availability, metadata leakage | §4.8 |
+| TB-4 | Backend / RPC ↔ Soroban contract | On-chain enforcement | Vaccination records, issuer allowlist, admin authority | §4.1, §4.5 |
+| TB-5 | Analytics service ↔ Backend API | Semi-trusted perimeter | Bulk verification data, issuer activity | §4.4, §4.8 |
+| TB-6 | Backend ↔ Database (SQLite + audit log) | Trusted storage | API keys, indexer cache, audit trail | §4.8 |
+| TB-7 | Repository ↔ CI/CD pipeline | Build-time trust | Release artifacts, deploy credentials, signing keys | §4.8 |
+| TB-8 | CI/CD ↔ AWS hosting environment | Cloud control plane | Secrets manager entries, IAM roles, network exposure | §4.8 |
 
 ---
 
@@ -209,6 +229,130 @@ Every public argument and stored collection has a documented maximum, enforced *
 
 Boundary tests assert that zero and maximum-valid inputs succeed, and one-over-limit inputs fail with a validation error **without mutating storage or emitting events**.
 
+### 4.8 Extended Boundary Analysis (issue #185)
+
+The sections above cover the contract, backend, frontend, and analytics service in STRIDE detail. This section completes the system-wide review by documenting the remaining boundaries — browser wallets, RPC providers, database, CI, and AWS — using the same structure: **assets, actors, abuse cases, mitigations, residual risks**.
+
+#### 4.8.1 Browser Wallet Boundary (TB-1)
+
+**Assets:** patient/issuer private keys (never leave the extension), signed transaction envelopes, SEP-10 challenge signatures, session JWT, wallet address.
+
+**Actors:** external attacker (phishing, XSS), malicious browser extension, malicious patient, compromised dependency in the frontend bundle.
+
+**Abuse cases:**
+- Phishing domain requests a signature on a transaction the user believes is a login.
+- XSS in the frontend reads a JWT from `localStorage` and exfiltrates it.
+- Malicious npm dependency in the frontend bundle intercepts `signTransaction` results.
+- Attacker tricks a patient into signing `register_patient` for a wallet they do not control.
+
+**Mitigations:** Freighter displays the requesting domain and transaction details before signing; SEP-10 challenges are domain-bound and expire after 5 minutes; backend enforces role checks server-side (F-E1); CSP and dependency review on the frontend bundle; JWT storage review tracked as OR-3.
+
+**Residual risks:** user approval fatigue on signature prompts; extension compromise is outside our control; frontend supply-chain risk is only partially mitigated by lockfiles and review (see §4.8.6).
+
+#### 4.8.2 API Boundary (TB-2)
+
+**Assets:** `JWT_SECRET`, `ISSUER_SECRET_KEY`, `ADMIN_SECRET_KEY`, `SEP10_SERVER_KEY`, verifier API keys, patient wallet addresses, audit log.
+
+**Actors:** external attacker, malicious patient, malicious issuer, malicious verifier, compromised backend process.
+
+**Abuse cases:**
+- Forged JWT granting `issuer` role (B-S2).
+- Replay of a captured SEP-10 signed transaction (B-S1).
+- Bulk harvesting of vaccination status via verifier API keys.
+- Credential stuffing against `/auth/sep10` to exhaust Horizon sequence numbers (B-D1).
+- Error responses or logs leaking secret material (B-I1).
+
+**Mitigations:** HS256 JWTs with validated claims; single-use nonces with 5-minute expiry; server-signature verification on challenges; role-separated middleware chains (`authMiddleware`, `issuerMiddleware`, `verifierApiKey`); trusted-proxy-aware rate limiting with `Retry-After` headers; structured logging with redaction of sensitive headers and payload fields; body-size limits; CORS allowlist (OR-7).
+
+**Residual risks:** per-instance rate limiting (OR-13); redaction is allowlist-based and must be extended for new endpoints (OR-14); `JWT_SECRET` compromise remains a full off-chain takeover until rotated.
+
+#### 4.8.3 RPC / Horizon Provider Boundary (TB-3)
+
+**Assets:** submitted transaction envelopes, transaction results, account sequence numbers, event streams used by the indexer, timing/activity metadata.
+
+**Actors:** malicious or compromised RPC provider, network attacker, external attacker abusing provider quotas.
+
+**Abuse cases:**
+- Provider censors or withholds `mint_vaccination` / `revoke_vaccination` submissions, blocking writes.
+- Provider reorders or delays submissions to influence event ordering observed by the indexer.
+- Provider logs correlate patient wallet addresses with issuer activity (metadata leakage).
+- Provider returns stale or fabricated simulation results, causing the backend to submit failing transactions.
+- Provider outage blocks all writes (B-D3).
+
+**Mitigations:** `withRetry` with exponential backoff in `soroban.js`; transaction results are verified against the contract's authoritative state rather than trusting provider responses; indexer replays events from ledger data and validates against contract reads; provider endpoints are configurable so a secondary provider can be swapped in; no secret keys are ever sent to the provider (only signed envelopes).
+
+**Residual risks:** no circuit breaker or automatic provider failover (OR-8); a provider can still observe which wallets transact and when — this is inherent to public ledger submission and accepted; provider-side censorship cannot be prevented, only detected via failed submission monitoring.
+
+#### 4.8.4 Contract Boundary (TB-4)
+
+Covered in detail in §4.1 and the soulbound enforcement matrix in §4.5. Summary of boundary-specific residual risks: admin key compromise enables malicious upgrade (C-T2, OR-4); soulbound guarantees depend on the absence of transfer entry points and must be re-verified on every upgrade (OR-11); revocation scope and duplicate-detection normalization must be formalized across contract and API (C-T3, C-T4).
+
+#### 4.8.5 Analytics Service Boundary (TB-5)
+
+**Assets:** aggregated issuer activity, anomaly data, backend `/events` and `/verify/:wallet` responses, service availability.
+
+**Actors:** unauthenticated external caller, malicious verifier, external attacker.
+
+**Abuse cases:**
+- Unauthenticated access to `/analytics/*` endpoints (A-S1).
+- Bulk harvest of issuer activity and anomaly data (A-I1).
+- Amplification of load on the backend via `/batch/verify` (A-D1).
+
+**Mitigations:** analytics is read-only against backend public endpoints and holds no JWT or admin key (A-E1); batch requests capped at 100 wallets; service runs on the internal Docker network only.
+
+**Residual risks:** authentication is not yet wired (OR-2) and there is no rate limiting on the service itself (OR-6); until both are fixed the service must not be exposed outside the internal network.
+
+#### 4.8.6 Database Boundary (TB-6)
+
+**Assets:** `api_keys` table (verifier API keys), indexer cache of on-chain events, `audit.log` (append-only NDJSON with hash chaining), SQLite database file and backups.
+
+**Actors:** compromised backend process, insider with filesystem access, attacker with backup access, accidental operator error.
+
+**Abuse cases:**
+- Reading `api_keys` to harvest verifier credentials.
+- Deleting or truncating `audit.log` to hide issuer actions (B-T2).
+- Replacing the indexer DB with an empty file, silently hiding data loss (B-T3).
+- Exfiltrating a backup containing wallet addresses and audit history.
+- SQL injection through unparameterized queries in new endpoints.
+
+**Mitigations:** API keys are stored server-side and never returned by list endpoints; audit log is append-only with hash chaining so tampering is detectable; startup and readiness checks validate schema version, required tables, and DB accessibility and fail fast on corruption (B-T3); all queries use parameterized statements; database file permissions restricted to the service user; backups encrypted at rest in the AWS environment (§4.8.7).
+
+**Residual risks:** hash chaining detects tampering but not wholesale replacement of the file (OR-5); filesystem access by the service process means a compromised backend can still write to the DB; backup retention and restore procedures require documented testing.
+
+#### 4.8.7 CI/CD Boundary (TB-7)
+
+**Assets:** source repository, build artifacts (backend image, contract WASM, frontend bundle), deploy credentials, signing keys used in release, test fixtures.
+
+**Actors:** supply-chain attacker (malicious npm/pip/cargo package), attacker with PR or workflow-file write access, compromised maintainer account.
+
+**Abuse cases:**
+- Malicious dependency executes during `npm install` / `pip install` and exfiltrates CI secrets.
+- Attacker opens a PR that modifies a workflow file to print secrets or publish a backdoored artifact.
+- Compromised maintainer account pushes directly to the release branch.
+- Contract WASM built from an unpinned revision differs from the audited artifact.
+- Secrets committed to the repository or printed in CI logs.
+
+**Mitigations:** dependency lockfiles with pinned versions; branch protection and required review on the default branch; workflow files require review like any other change; CI secrets scoped to the minimum required job and never exposed to pull requests from forks; contract WASM hash recorded and compared against the audited revision (OR-10); secret scanning on push; log redaction in CI output.
+
+**Residual risks:** transitive dependency compromise remains possible despite lockfiles; a maintainer account compromise can bypass review if branch protection is misconfigured; build reproducibility of the contract WASM is not yet verified end-to-end.
+
+#### 4.8.8 AWS Hosting Boundary (TB-8)
+
+**Assets:** secrets manager entries (`ADMIN_SECRET_KEY`, `ISSUER_SECRET_KEY`, `JWT_SECRET`, `SEP10_SERVER_KEY`), IAM roles and policies, EC2/ECS task definitions, security groups, load balancer configuration, CloudWatch logs, S3 backups, instance metadata service.
+
+**Actors:** external attacker, attacker with a compromised workload identity, insider with console access, misconfigured automation.
+
+**Abuse cases:**
+- Over-permissive IAM role allows a compromised backend task to read all secrets.
+- SSRF from the backend reaches the instance metadata service and steals task credentials.
+- Security group or load balancer misconfiguration exposes the analytics service or database port to the internet.
+- CloudTrail/CloudWatch logs not retained long enough to investigate an incident.
+- Unencrypted S3 backup of the SQLite DB exposes wallet addresses and audit history.
+
+**Mitigations:** secrets stored in AWS Secrets Manager and injected at runtime, never baked into images; per-service IAM roles with least privilege; IMDSv2 enforced to block SSRF credential theft; security groups restrict backend and analytics to the internal network and only the load balancer is public; TLS terminated at the load balancer; S3 backups encrypted with SSE and access restricted to the backup role; CloudTrail enabled with retention aligned to the audit policy; `TRUSTED_PROXIES` configured to match the load balancer topology (OR-13).
+
+**Residual risks:** a compromised backend task can still read the secrets its role is permitted to access — least privilege limits but does not eliminate this; console-level insider access is governed by IAM and MFA but not technically prevented; cloud misconfiguration drift requires periodic review.
+
 ---
 
 ## 5. Open Risks (Prioritized)
@@ -230,6 +374,30 @@ Boundary tests assert that zero and maximum-valid inputs succeed, and one-over-l
 | OR-13 | Rate limits are per-instance and keyed on trusted client identity; behind an untrusted or misconfigured proxy, limits may be bypassed or over-applied | **Medium** | Backend / Infra | Configure `TRUSTED_PROXIES` to match the deployment topology; add shared limiter for multi-instance deployments |
 | OR-14 | Log redaction is deny-by-allowlist on known fields — new endpoints may log unredacted payloads | **Medium** | Backend | Extend redaction tests when adding endpoints; review serializers in code review |
 | OR-15 | Date/timezone normalization rejects ambiguous input — legacy records with offset-bearing dates may need migration | **Low** | Backend | Backfill historical records to UTC; document accepted formats in API schema |
+| OR-16 | RPC provider is a single point of trust for submission and event observation — censorship, reordering, or metadata correlation | **Medium** | Backend / Infra | Configure a secondary RPC provider with failover; monitor submission failures; document provider trust assumptions |
+| OR-17 | CI/CD pipeline can be subverted via dependency compromise, workflow-file edits, or maintainer account takeover | **High** | DevOps / Security | Enforce branch protection and required review on workflow files; scope CI secrets per job; verify contract WASM hash against audited revision |
+| OR-18 | AWS IAM or security-group misconfiguration could expose secrets, the analytics service, or the database | **High** | DevOps | Least-privilege per-service roles, IMDSv2 enforced, internal-only security groups, encrypted backups, CloudTrail retention verified |
+| OR-19 | Database backups and `api_keys` table are high-value targets for exfiltration | **Medium** | Backend / Infra | Encrypt backups at rest, restrict backup role, rotate verifier API keys on suspected exposure |
+
+### 5.1 High-Risk Findings Register (issue #185)
+
+Every finding rated **Critical** or **High** in §4 and §5 must have a named owner, a due date, and a tracked remediation issue. This register is the authoritative list; it is reviewed at each threat-model revision.
+
+| Finding | Boundary | Severity | Owner | Due date | Tracked remediation issue |
+|---|---|---|---|---|---|
+| OR-1 — `register_patient` uses `ADMIN_SECRET_KEY` placeholder; patient auth not satisfied on-chain | Contract / Backend / Frontend | Critical | Backend + Frontend leads | 2026-05-15 | #186 |
+| OR-10 — Independent security audit not complete; scope, pinned revision, WASM hash, and findings unrecorded | Contract | Critical | Security lead | 2026-05-22 | #73 |
+| OR-2 — Analytics endpoints have no authentication | Analytics (TB-5) | High | Python service owner | 2026-05-08 | #187 |
+| OR-3 — JWT storage in frontend may be `localStorage` (XSS-exposed) | Browser wallet (TB-1) | High | Frontend lead | 2026-05-08 | #188 |
+| OR-4 — Admin key is a single point of failure; no HSM or event monitoring | Contract / AWS (TB-4, TB-8) | High | DevOps lead | 2026-05-15 | #189 |
+| OR-11 — Soulbound enforcement depends on absence of transfer entry points; future upgrades could reintroduce them | Contract (TB-4) | High | Contracts lead | 2026-05-15 | #190 |
+| OR-17 — CI/CD pipeline subversion via dependency, workflow-file, or maintainer compromise | CI/CD (TB-7) | High | DevOps / Security leads | 2026-05-15 | #191 |
+| OR-18 — AWS IAM or security-group misconfiguration could expose secrets, analytics, or database | AWS (TB-8) | High | DevOps lead | 2026-05-15 | #192 |
+| A-S1 / A-I1 — Unauthenticated analytics access enables bulk harvest of issuer activity | Analytics (TB-5) | High | Python service owner | 2026-05-08 | #187 |
+| B-E3 — `ADMIN_SECRET_KEY` used for `register_patient` on behalf of patient | Backend API (TB-2) | High | Backend lead | 2026-05-15 | #186 |
+| F-S2 — XSS could exfiltrate JWT if stored in `localStorage` | Browser wallet (TB-1) | High | Frontend lead | 2026-05-08 | #188 |
+
+Due dates are targets for remediation to be merged and verified; any finding not closed by its due date must be escalated at the next security review and recorded in §7.
 
 ---
 
@@ -248,6 +416,11 @@ Boundary tests assert that zero and maximum-valid inputs succeed, and one-over-l
 - [ ] Input/collection bounds (§4.7) enforced with boundary tests passing
 - [ ] OR-13: Trusted proxy configuration verified; shared rate limiter in place for multi-instance deployment
 - [ ] OR-14: Log redaction tests cover all request/error serializers
+- [ ] OR-16: Secondary RPC provider configured with failover; provider trust assumptions documented
+- [ ] OR-17: CI/CD hardening complete — branch protection, workflow-file review, per-job secret scoping, WASM hash verification
+- [ ] OR-18: AWS least-privilege IAM, IMDSv2, internal-only security groups, encrypted backups, and CloudTrail retention verified
+- [ ] OR-19: Database backups encrypted and backup role restricted; verifier API key rotation procedure documented
+- [ ] All high-risk findings in §5.1 closed or explicitly accepted with sign-off
 - [ ] Database integrity checks enabled at startup and readiness; operator alerting wired for corruption
 - [ ] Date/timezone normalization documented in API schema and historical records backfilled to UTC
 - [ ] All secret keys rotated from testnet values
@@ -264,3 +437,4 @@ Boundary tests assert that zero and maximum-valid inputs succeed, and one-over-l
 | 2026-04-28 | 1.1 | — | Added soulbound enforcement matrix (§4.5, #75), privacy field classification (§4.6, #76), input/collection bounds (§4.7, #77), audit risk OR-10 (#73) |
 | 2026-04-28 | 1.1 | — | Added trusted-proxy rate limiting, log redaction, DB integrity checks, and date/timezone normalization (issues #55, #58, #63, #64) |
 | 2026-04-28 | 1.2 | — | Added revocation scope, duplicate detection, issuer lifecycle, and admin recovery/rotation threats (issues #79–#82) |
+| 2026-04-28 | 1.3 | — | System-wide threat-model review (issue #185): added boundary inventory (§3.1), extended boundary analysis for browser wallets, APIs, RPC providers, contract, analytics, database, CI, and AWS (§4.8), new open risks OR-16–OR-19, and high-risk findings register with owners, due dates, and remediation issues (§5.1) |

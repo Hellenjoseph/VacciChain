@@ -111,6 +111,68 @@ variable "event_index_backup_retention_days" {
   default = 14
 }
 
+# Encryption at rest (Backlog 188).
+# Every sensitive persistence layer in production must be encrypted with a
+# customer-managed KMS key. Key ownership:
+#   - RDS storage, snapshots and automated backups: kms_key_id below
+#     (owned by the Vaccichain platform/security team, rotated annually).
+#   - EFS volumes backing backend/analytics tasks: module.ecs efs_kms_key_arn.
+#   - S3 backup/export buckets: module.backups kms_key_arn (SSE-KMS, bucket
+#     keys disabled so every object is encrypted with the CMK).
+#   - CloudWatch log groups (audit logs): module.logs kms_key_arn.
+#   - Terraform state bucket: alias/vaccichain-tfstate (see backend block).
+# Disabling encryption in production is rejected by the validations below.
+variable "kms_key_id" {
+  description = "Customer-managed KMS key ARN used to encrypt production RDS storage and backups."
+  type        = string
+
+  validation {
+    condition     = can(regex("^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]{36}$", var.kms_key_id))
+    error_message = "kms_key_id must be a customer-managed KMS key ARN; encryption at rest is mandatory in production."
+  }
+}
+
+variable "storage_encrypted" {
+  description = "Whether production storage and backups are encrypted at rest. Must be true."
+  type        = bool
+  default     = true
+
+  validation {
+    condition     = var.storage_encrypted == true
+    error_message = "storage_encrypted must be true in production; unencrypted storage is not permitted."
+  }
+}
+
+variable "backup_bucket_kms_key_arn" {
+  description = "Customer-managed KMS key ARN for the S3 backup/export bucket."
+  type        = string
+
+  validation {
+    condition     = can(regex("^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]{36}$", var.backup_bucket_kms_key_arn))
+    error_message = "backup_bucket_kms_key_arn must be a customer-managed KMS key ARN."
+  }
+}
+
+variable "log_group_kms_key_arn" {
+  description = "Customer-managed KMS key ARN for CloudWatch log groups (audit logs)."
+  type        = string
+
+  validation {
+    condition     = can(regex("^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]{36}$", var.log_group_kms_key_arn))
+    error_message = "log_group_kms_key_arn must be a customer-managed KMS key ARN."
+  }
+}
+
+variable "efs_kms_key_arn" {
+  description = "Customer-managed KMS key ARN for EFS volumes used by backend/analytics tasks."
+  type        = string
+
+  validation {
+    condition     = can(regex("^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]{36}$", var.efs_kms_key_arn))
+    error_message = "efs_kms_key_arn must be a customer-managed KMS key ARN."
+  }
+}
+
 # Trust-proxy topology (Backlog 056).
 # The backend sits behind a single ALB, so exactly one proxy hop is trusted.
 # This must match the deployed load-balancer topology to prevent spoofed
@@ -162,6 +224,32 @@ module "event_index_db" {
   multi_az              = true
   backup_retention_days = var.event_index_backup_retention_days
   deletion_protection   = true
+
+  # Encryption at rest (Backlog 188): storage, snapshots and automated backups
+  # are encrypted with the platform-owned customer-managed KMS key.
+  storage_encrypted = var.storage_encrypted
+  kms_key_id        = var.kms_key_id
+}
+
+# S3 bucket for database/export backups, encrypted with SSE-KMS (Backlog 188).
+module "backups" {
+  source = "../../modules/s3_backups"
+
+  name              = "vaccichain-${local.env}-backups"
+  kms_key_arn       = var.backup_bucket_kms_key_arn
+  sse_algorithm     = "aws:kms"
+  bucket_key_enabled = false
+  versioning        = true
+  block_public_access = true
+}
+
+# CloudWatch log groups holding audit logs, encrypted with a CMK (Backlog 188).
+module "logs" {
+  source = "../../modules/logs"
+
+  name            = "vaccichain-${local.env}"
+  kms_key_arn     = var.log_group_kms_key_arn
+  retention_days  = 365
 }
 
 module "ecs" {
@@ -177,6 +265,10 @@ module "ecs" {
   backend_cpu     = 1024
   backend_memory  = 2048
   desired_count   = local.backend_desired_count
+
+  # Encryption at rest for EFS volumes shared by backend/analytics tasks (Backlog 188).
+  efs_kms_key_arn = var.efs_kms_key_arn
+  efs_encrypted   = var.storage_encrypted
 
   # Persistence and proxy configuration passed to the backend tasks.
   backend_environment = local.backend_environment
@@ -230,3 +322,11 @@ output "event_index_endpoint" {
 }
 
 output "trust_proxy_hops" { value = var.trust_proxy_hops }
+
+output "backup_bucket_name" {
+  value = module.backups.bucket_name
+}
+
+output "audit_log_group_name" {
+  value = module.logs.log_group_name
+}

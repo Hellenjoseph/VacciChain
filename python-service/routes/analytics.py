@@ -4,6 +4,9 @@ from fastapi import APIRouter, Depends, HTTPException
 import httpx
 from auth import require_analytics_auth
 
+# Access policy: every analytics endpoint (including /ready) requires a valid
+# service credential via `require_analytics_auth`. The router-level dependency
+# is the single source of truth; individual routes must not opt out of it.
 router = APIRouter(tags=["Analytics"], dependencies=[Depends(require_analytics_auth)])
 
 BACKEND_URL = os.getenv("BACKEND_URL", "http://backend:4000")
@@ -62,7 +65,7 @@ async def check_backend_readiness() -> dict:
     return {"ready": True, "backend_url": BACKEND_URL}
 
 
-@router.get("/ready")
+@router.get("/ready", dependencies=[Depends(require_analytics_auth)])
 async def readiness():
     """
     Readiness endpoint for the analytics service.
@@ -88,7 +91,7 @@ async def readiness():
         ) from exc
 
 
-@router.get("/rates")
+@router.get("/rates", dependencies=[Depends(require_analytics_auth)])
 async def vaccination_rates():
     """
     Get vaccination counts grouped by vaccine name.
@@ -113,7 +116,7 @@ async def vaccination_rates():
     return {"rates": dict(counts), "total_mints": len(events)}
 
 
-@router.get("/issuers")
+@router.get("/issuers", dependencies=[Depends(require_analytics_auth)])
 async def issuer_activity():
     """
     Get issuer activity statistics.
@@ -146,7 +149,7 @@ async def issuer_activity():
     return {"issuers": list(stats.values())}
 
 
-@router.get("/anomalies")
+@router.get("/anomalies", dependencies=[Depends(require_analytics_auth)])
 async def anomaly_detection():
     """
     Detect anomalous issuer activity.

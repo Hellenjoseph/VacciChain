@@ -1,8 +1,51 @@
 import pytest
 import asyncio
+import os
+import time
 from unittest.mock import patch, AsyncMock, MagicMock
 from httpx import AsyncClient, ASGITransport
 from main import app
+
+
+# ============================================================================
+# Analytics Access Policy
+# ============================================================================
+# Analytics routes (/analytics/rates, /analytics/issuers, /analytics/anomalies)
+# are protected. Callers must present either:
+#   * a valid service API key via the X-API-Key header, or
+#   * a valid JWT (Authorization: Bearer <token>) whose role is "issuer".
+# Missing or invalid credentials -> 401 Unauthorized.
+# Valid credentials without the issuer role -> 403 Forbidden.
+# ============================================================================
+
+TEST_API_KEY = "test-analytics-api-key"
+TEST_JWT_SECRET = "test-jwt-signing-secret"
+
+
+def _make_jwt(role: str, exp_offset: int = 3600, secret: str = TEST_JWT_SECRET) -> str:
+    """Build a signed HS256 JWT for tests using the shared secret."""
+    import jwt
+
+    payload = {
+        "sub": "test-user",
+        "role": role,
+        "exp": int(time.time()) + exp_offset,
+    }
+    return jwt.encode(payload, secret, algorithm="HS256")
+
+
+@pytest.fixture
+def analytics_auth_env(monkeypatch):
+    """Configure analytics auth settings for the duration of a test."""
+    monkeypatch.setenv("ANALYTICS_API_KEY", TEST_API_KEY)
+    monkeypatch.setenv("JWT_SECRET", TEST_JWT_SECRET)
+    # Reload settings so the auth dependency picks up the test values.
+    import importlib
+    import config
+    importlib.reload(config)
+    import routes.analytics as analytics_module
+    importlib.reload(analytics_module)
+    yield
 
 
 @pytest.fixture
@@ -33,7 +76,7 @@ async def test_health():
 # ============================================================================
 
 @pytest.mark.asyncio
-async def test_analytics_rates(mock_fetch_events):
+async def test_analytics_rates(mock_fetch_events, analytics_auth_env):
     """Test vaccination rates endpoint with multiple vaccines."""
     mock_fetch_events.return_value = [
         {"payload": {"vaccine_name": "COVID-19"}, "ledger": 100},
@@ -42,7 +85,7 @@ async def test_analytics_rates(mock_fetch_events):
         {"payload": {"vaccine_name": "Measles"}, "ledger": 103},
     ]
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        res = await client.get("/analytics/rates")
+        res = await client.get("/analytics/rates", headers={"X-API-Key": TEST_API_KEY})
     
     assert res.status_code == 200
     body = res.json()
@@ -53,11 +96,11 @@ async def test_analytics_rates(mock_fetch_events):
 
 
 @pytest.mark.asyncio
-async def test_analytics_rates_empty(mock_fetch_events):
+async def test_analytics_rates_empty(mock_fetch_events, analytics_auth_env):
     """Test vaccination rates with no events."""
     mock_fetch_events.return_value = []
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        res = await client.get("/analytics/rates")
+        res = await client.get("/analytics/rates", headers={"X-API-Key": TEST_API_KEY})
     
     assert res.status_code == 200
     body = res.json()
@@ -66,7 +109,7 @@ async def test_analytics_rates_empty(mock_fetch_events):
 
 
 @pytest.mark.asyncio
-async def test_analytics_rates_missing_vaccine_name(mock_fetch_events):
+async def test_analytics_rates_missing_vaccine_name(mock_fetch_events, analytics_auth_env):
     """Test vaccination rates handles missing vaccine_name gracefully."""
     mock_fetch_events.return_value = [
         {"payload": {"vaccine_name": "COVID-19"}, "ledger": 100},
@@ -74,7 +117,7 @@ async def test_analytics_rates_missing_vaccine_name(mock_fetch_events):
         {"payload": {"1": "Flu"}, "ledger": 102},  # Alternative format
     ]
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        res = await client.get("/analytics/rates")
+        res = await client.get("/analytics/rates", headers={"X-API-Key": TEST_API_KEY})
     
     assert res.status_code == 200
     body = res.json()
@@ -83,7 +126,7 @@ async def test_analytics_rates_missing_vaccine_name(mock_fetch_events):
 
 
 @pytest.mark.asyncio
-async def test_analytics_issuers(mock_fetch_events):
+async def test_analytics_issuers(mock_fetch_events, analytics_auth_env):
     """Test issuer activity endpoint."""
     mock_fetch_events.return_value = [
         {"payload": {"issuer": "GISSUER1"}, "ledger": 100},
@@ -92,7 +135,7 @@ async def test_analytics_issuers(mock_fetch_events):
         {"payload": {"issuer": "GISSUER2"}, "ledger": 105},
     ]
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        res = await client.get("/analytics/issuers")
+        res = await client.get("/analytics/issuers", headers={"X-API-Key": TEST_API_KEY})
     
     assert res.status_code == 200
     body = res.json()
@@ -112,11 +155,11 @@ async def test_analytics_issuers(mock_fetch_events):
 
 
 @pytest.mark.asyncio
-async def test_analytics_issuers_empty(mock_fetch_events):
+async def test_analytics_issuers_empty(mock_fetch_events, analytics_auth_env):
     """Test issuer activity with no events."""
     mock_fetch_events.return_value = []
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        res = await client.get("/analytics/issuers")
+        res = await client.get("/analytics/issuers", headers={"X-API-Key": TEST_API_KEY})
     
     assert res.status_code == 200
     body = res.json()
@@ -124,7 +167,7 @@ async def test_analytics_issuers_empty(mock_fetch_events):
 
 
 @pytest.mark.asyncio
-async def test_analytics_issuers_missing_issuer(mock_fetch_events):
+async def test_analytics_issuers_missing_issuer(mock_fetch_events, analytics_auth_env):
     """Test issuer activity handles missing issuer field."""
     mock_fetch_events.return_value = [
         {"payload": {"issuer": "GISSUER1"}, "ledger": 100},
@@ -132,7 +175,7 @@ async def test_analytics_issuers_missing_issuer(mock_fetch_events):
         {"payload": {"2": "GISSUER2"}, "ledger": 102},  # Alternative format
     ]
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        res = await client.get("/analytics/issuers")
+        res = await client.get("/analytics/issuers", headers={"X-API-Key": TEST_API_KEY})
     
     assert res.status_code == 200
     body = res.json()
@@ -140,7 +183,7 @@ async def test_analytics_issuers_missing_issuer(mock_fetch_events):
 
 
 @pytest.mark.asyncio
-async def test_analytics_anomalies(mock_fetch_events):
+async def test_analytics_anomalies(mock_fetch_events, analytics_auth_env):
     """Test anomaly detection endpoint."""
     # Create events with one issuer exceeding threshold (default 50)
     events = []
@@ -152,7 +195,7 @@ async def test_analytics_anomalies(mock_fetch_events):
     mock_fetch_events.return_value = events
     
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        res = await client.get("/analytics/anomalies")
+        res = await client.get("/analytics/anomalies", headers={"X-API-Key": TEST_API_KEY})
     
     assert res.status_code == 200
     body = res.json()
@@ -165,18 +208,126 @@ async def test_analytics_anomalies(mock_fetch_events):
 
 
 @pytest.mark.asyncio
-async def test_analytics_anomalies_no_flagged(mock_fetch_events):
+async def test_analytics_anomalies_no_flagged(mock_fetch_events, analytics_auth_env):
     """Test anomaly detection with no anomalies."""
     mock_fetch_events.return_value = [
         {"payload": {"issuer": "GISSUER1"}, "ledger": 100},
         {"payload": {"issuer": "GISSUER2"}, "ledger": 101},
     ]
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        res = await client.get("/analytics/anomalies")
+        res = await client.get("/analytics/anomalies", headers={"X-API-Key": TEST_API_KEY})
     
     assert res.status_code == 200
     body = res.json()
     assert body["flagged_issuers"] == []
+
+
+# ============================================================================
+# Analytics Authentication & Authorization Tests
+# ============================================================================
+
+ANALYTICS_ROUTES = [
+    "/analytics/rates",
+    "/analytics/issuers",
+    "/analytics/anomalies",
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ANALYTICS_ROUTES)
+async def test_analytics_missing_credentials_returns_401(route, mock_fetch_events, analytics_auth_env):
+    """Analytics routes reject requests with no credentials."""
+    mock_fetch_events.return_value = []
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.get(route)
+
+    assert res.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ANALYTICS_ROUTES)
+async def test_analytics_invalid_api_key_returns_401(route, mock_fetch_events, analytics_auth_env):
+    """Analytics routes reject an incorrect API key."""
+    mock_fetch_events.return_value = []
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.get(route, headers={"X-API-Key": "wrong-api-key"})
+
+    assert res.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ANALYTICS_ROUTES)
+async def test_analytics_invalid_jwt_returns_401(route, mock_fetch_events, analytics_auth_env):
+    """Analytics routes reject a malformed or wrongly signed JWT."""
+    mock_fetch_events.return_value = []
+    bad_token = _make_jwt("issuer", secret="not-the-right-secret")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.get(route, headers={"Authorization": f"Bearer {bad_token}"})
+
+    assert res.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ANALYTICS_ROUTES)
+async def test_analytics_expired_jwt_returns_401(route, mock_fetch_events, analytics_auth_env):
+    """Analytics routes reject an expired JWT."""
+    mock_fetch_events.return_value = []
+    expired_token = _make_jwt("issuer", exp_offset=-60)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.get(route, headers={"Authorization": f"Bearer {expired_token}"})
+
+    assert res.status_code == 401
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ANALYTICS_ROUTES)
+async def test_analytics_non_issuer_jwt_returns_403(route, mock_fetch_events, analytics_auth_env):
+    """A valid JWT without the issuer role is forbidden."""
+    mock_fetch_events.return_value = []
+    token = _make_jwt("viewer")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.get(route, headers={"Authorization": f"Bearer {token}"})
+
+    assert res.status_code == 403
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ANALYTICS_ROUTES)
+async def test_analytics_valid_api_key_returns_200(route, mock_fetch_events, analytics_auth_env):
+    """A valid service API key grants access to analytics routes."""
+    mock_fetch_events.return_value = []
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.get(route, headers={"X-API-Key": TEST_API_KEY})
+
+    assert res.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ANALYTICS_ROUTES)
+async def test_analytics_valid_issuer_jwt_returns_200(route, mock_fetch_events, analytics_auth_env):
+    """A valid issuer JWT grants access to analytics routes."""
+    mock_fetch_events.return_value = []
+    token = _make_jwt("issuer")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.get(route, headers={"Authorization": f"Bearer {token}"})
+
+    assert res.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_analytics_unauthorized_cannot_retrieve_data(mock_fetch_events, analytics_auth_env):
+    """Unauthorized callers must not receive protected analytics payloads."""
+    mock_fetch_events.return_value = [
+        {"payload": {"vaccine_name": "COVID-19", "issuer": "GISSUER1"}, "ledger": 100},
+    ]
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.get("/analytics/rates")
+
+    assert res.status_code == 401
+    body = res.json()
+    assert "rates" not in body
+    assert "total_mints" not in body
+    mock_fetch_events.assert_not_called()
 
 
 # ============================================================================

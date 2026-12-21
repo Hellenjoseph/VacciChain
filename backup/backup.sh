@@ -10,6 +10,12 @@ S3_BUCKET=${S3_BUCKET_NAME:-""}
 RETENTION_DAYS=${RETENTION_DAYS:-30}
 METRICS_FILE=${BACKUP_METRICS_FILE:-"/var/lib/node_exporter/textfile/backup.prom"}
 S3_KEY="vaccichain_${TIMESTAMP}.db"
+# KMS key used for server-side encryption of backups at rest.
+# Key ownership: the platform security team owns this customer-managed KMS key
+# (see docs/encryption.md). It must be provided via BACKUP_KMS_KEY_ID; backups
+# are never uploaded unencrypted.
+BACKUP_KMS_KEY_ID=${BACKUP_KMS_KEY_ID:-""}
+=======
 
 START_EPOCH=$(date +%s)
 
@@ -58,6 +64,10 @@ echo "Starting backup process at $(date)..."
 
 if [ -z "$S3_BUCKET" ]; then
   fail_backup "S3_BUCKET_NAME is not set."
+fi
+
+if [ -z "$BACKUP_KMS_KEY_ID" ]; then
+  fail_backup "BACKUP_KMS_KEY_ID is not set; refusing to upload unencrypted backups."
 fi
 
 if [ ! -f "$DB_FILE" ]; then
@@ -109,9 +119,10 @@ else
 fi
 echo "Backup SHA-256: $BACKUP_SHA256"
 
-# 2. Upload to S3 with server-side encryption
-echo "Uploading $BACKUP_FILE to s3://$S3_BUCKET/$S3_KEY..."
-if ! aws s3 cp "$BACKUP_FILE" "s3://$S3_BUCKET/$S3_KEY" --sse AES256; then
+# 2. Upload to S3 with server-side encryption using SSE-KMS
+echo "Uploading $BACKUP_FILE to s3://$S3_BUCKET/$S3_KEY (SSE-KMS)..."
+if ! aws s3 cp "$BACKUP_FILE" "s3://$S3_BUCKET/$S3_KEY" \
+  --sse aws:kms --sse-kms-key-id "$BACKUP_KMS_KEY_ID"; then
   fail_backup "S3 upload failed."
 fi
 
@@ -129,10 +140,22 @@ fi
 
 REMOTE_SSE=$(aws s3api head-object --bucket "$S3_BUCKET" --key "$S3_KEY" \
   --query 'ServerSideEncryption' --output text 2>/dev/null || echo "")
-if [ "$REMOTE_SSE" != "AES256" ]; then
-  fail_backup "Server-side encryption not applied (got: ${REMOTE_SSE:-none})."
+if [ "$REMOTE_SSE" != "aws:kms" ]; then
+  fail_backup "Server-side encryption (SSE-KMS) not applied (got: ${REMOTE_SSE:-none})."
 fi
-echo "Upload verified: size=$BACKUP_SIZE encryption=$REMOTE_SSE"
+
+REMOTE_KMS_KEY=$(aws s3api head-object --bucket "$S3_BUCKET" --key "$S3_KEY" \
+  --query 'SSEKMSKeyId' --output text 2>/dev/null || echo "")
+if [ -z "$REMOTE_KMS_KEY" ] || [ "$REMOTE_KMS_KEY" = "None" ]; then
+  fail_backup "SSE-KMS key id not reported on uploaded object."
+fi
+# The reported key id may be an ARN or a bare key id; compare the trailing segment.
+REMOTE_KMS_KEY_ID=$(echo "$REMOTE_KMS_KEY" | awk -F'/' '{print $NF}')
+EXPECTED_KMS_KEY_ID=$(echo "$BACKUP_KMS_KEY_ID" | awk -F'/' '{print $NF}')
+if [ "$REMOTE_KMS_KEY_ID" != "$EXPECTED_KMS_KEY_ID" ]; then
+  fail_backup "SSE-KMS key mismatch: expected ${EXPECTED_KMS_KEY_ID}, got ${REMOTE_KMS_KEY_ID}."
+fi
+echo "Upload verified: size=$BACKUP_SIZE encryption=$REMOTE_SSE kms_key=$REMOTE_KMS_KEY_ID"
 
 # 3. Clean up old backups on S3 (Retention policy)
 # Calculate the cutoff date. We use GNU/Alpine date manipulation.

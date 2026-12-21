@@ -34,6 +34,7 @@ This guide covers deploying VacciChain to a production environment on AWS ECS Fa
 17. [Terraform Dependency Scanning](#17-terraform-dependency-scanning)
 18. [Canary / Blue-Green Deployment and Rollback Drills](#18-canary--blue-green-deployment-and-rollback-drills)
 19. [Image and Artifact Retention Policy](#19-image-and-artifact-retention-policy)
+20. [Encryption at Rest](#20-encryption-at-rest)
 
 ---
 
@@ -1581,6 +1582,121 @@ Cleanup jobs run in dry-run mode first and log every candidate for deletion; any
 
 ---
 
+## 20. Encryption at Rest
+
+Every sensitive persistence layer must be encrypted at rest in production. This section documents the encryption configuration, key ownership, and verification steps for each layer. Infrastructure tests (`infra/tests/encryption.tftest.hcl` and the `encryption-at-rest` CI job) **reject** any production storage or backup resource that is not encrypted, so a misconfigured plan cannot be applied.
+
+### 20.1 Encryption Coverage Matrix
+
+| Persistence layer | Where it lives | Encryption at rest | Key type | Key owner |
+|---|---|---|---|---|
+| SQLite database volume | EFS access point mounted at `/data` (`/data/vaccichain.db`) | EFS encryption at rest (KMS) | Customer-managed KMS key `vaccichain-{env}-data` | Platform/Security team (see 20.3) |
+| Database backups | `/data/backups` on EFS, copied to S3 `vaccichain-{env}-backups` | EFS KMS + S3 SSE-KMS (`aws:kms`) with bucket key disabled | Customer-managed KMS key `vaccichain-{env}-backups` | Platform/Security team |
+| Audit logs (local) | `/data/audit.log` and rotated segments on EFS | EFS encryption at rest (KMS) | Customer-managed KMS key `vaccichain-{env}-data` | Platform/Security team |
+| Audit logs (shipped) | CloudWatch Logs `/ecs/vaccichain-{env}/*` and S3 archive with Object Lock | CloudWatch Logs KMS encryption + S3 SSE-KMS | Customer-managed KMS key `vaccichain-{env}-logs` | Platform/Security team |
+| Secrets | AWS Secrets Manager `vaccichain/{env}/*` | Secrets Manager default KMS encryption | Customer-managed KMS key `vaccichain-{env}-secrets` | Security team (break-glass: see 20.3) |
+| Container images | ECR repositories | ECR AES256 (or KMS) encryption | AWS-managed (AES256) | AWS / Platform team |
+| Terraform state | S3 `vaccichain-tfstate-{env}` + DynamoDB lock table | S3 SSE (see `backend.hcl` `encrypt = true`) + DynamoDB AWS-owned encryption | AWS-managed | Platform team |
+| CloudWatch log groups | `/ecs/vaccichain-{env}/*` | KMS (`kms_key_id` set by Terraform) | Customer-managed KMS key `vaccichain-{env}-logs` | Platform/Security team |
+
+**Rules:**
+
+- Production storage and backups **must** use customer-managed KMS keys (CMKs), not AWS-managed keys, so that key rotation, access policy, and revocation are under our control.
+- EFS, S3 backup buckets, and CloudWatch log groups must never be created without an explicit `kms_key_arn` / `kms_master_key_id` in production.
+- Keys are per-environment (`staging` and `production` never share a key) and per-purpose (data, backups, logs, secrets) to limit blast radius.
+- Key rotation is enabled (`enable_key_rotation = true`) on every CMK; rotation is annual and automatic.
+
+### 20.2 Verifying Encryption in a Deployed Environment
+
+Run these checks after provisioning and after any infrastructure change. Record the output in the release checklist.
+
+```bash
+export ENV=production
+export AWS_REGION=us-east-1
+
+# 1. EFS file system is encrypted with the expected CMK
+EFS_ID=$(aws efs describe-file-systems \
+  --query "FileSystems[?Name=='vaccichain-$ENV-data'].FileSystemId" --output text)
+aws efs describe-file-systems --file-system-id "$EFS_ID" \
+  --query 'FileSystems[0].{encrypted:Encrypted,kms:KmsKeyId}'
+# Expected: encrypted=true and kms = arn:aws:kms:...:key/<vaccichain-prod-data key id>
+
+# 2. Backup bucket enforces SSE-KMS and blocks unencrypted uploads
+aws s3api get-bucket-encryption --bucket "vaccichain-$ENV-backups" \
+  --query 'ServerSideEncryptionConfiguration.Rules[0].ApplyServerSideEncryptionByDefault'
+# Expected: SSEAlgorithm = aws:kms, KMSMasterKeyID = <vaccichain-prod-backups key>
+
+aws s3api get-bucket-policy --bucket "vaccichain-$ENV-backups" \
+  --query Policy --output text | jq -e \
+  '.Statement[] | select(.Condition.StringNotEquals["s3:x-amz-server-side-encryption"] == "aws:kms")' >/dev/null
+# Expected: exit 0 — a bucket policy denies PutObject without SSE-KMS
+
+# 3. CloudWatch log groups use the logs CMK
+aws logs describe-log-groups \
+  --log-group-name-prefix "/ecs/vaccichain-$ENV" \
+  --query 'logGroups[].{name:logGroupName,kms:kmsKeyId}'
+# Expected: every group has a non-null kmsKeyId pointing at vaccichain-prod-logs
+
+# 4. Secrets Manager secrets use the secrets CMK
+aws secretsmanager describe-secret --secret-id "vaccichain/$ENV/stellar" \
+  --query '{name:Name,kms:KmsKeyId}'
+# Expected: kms = <vaccichain-prod-secrets key>
+
+# 5. ECR repositories are encrypted
+for repo in vaccichain-backend vaccichain-frontend vaccichain-python; do
+  aws ecr describe-repositories --repository-names "$repo" \
+    --query 'repositories[0].encryptionConfiguration.encryptionType' --output text
+done
+# Expected: AES256 (or KMS)
+
+# 6. KMS keys have rotation enabled
+for alias in data backups logs secrets; do
+  KEY_ID=$(aws kms describe-key --key-id "alias/vaccichain-$ENV-$alias" \
+    --query 'KeyMetadata.KeyId' --output text)
+  aws kms get-key-rotation-status --key-id "$KEY_ID" \
+    --query 'KeyRotationEnabled' --output text
+done
+# Expected: True for every key
+```
+
+### 20.3 Key Ownership and Access
+
+| Key alias | Purpose | Owner (accountable) | Who may use it | Rotation |
+|---|---|---|---|---|
+| `alias/vaccichain-{env}-data` | EFS (SQLite DB + local audit log) | Platform/Security team | ECS task role, backup job role | Annual (automatic) |
+| `alias/vaccichain-{env}-backups` | S3 backup bucket | Platform/Security team | Backup job role, restore operator role | Annual (automatic) |
+| `alias/vaccichain-{env}-logs` | CloudWatch Logs + S3 audit archive | Platform/Security team | ECS task execution role, CloudWatch Logs service principal | Annual (automatic) |
+| `alias/vaccichain-{env}-secrets` | Secrets Manager | Security team | ECS task execution role, ECS task role (read-only) | Annual (automatic) |
+
+- **Ownership:** the Security team is accountable for key policy and rotation; the Platform team operates the keys day to day. Ownership is recorded in the key's `Owner` tag (`Owner=platform-security`) and in the infrastructure repository.
+- **Least privilege:** key policies grant `kms:Decrypt`/`kms:GenerateDataKey` only to the specific IAM roles listed above. No human role has standing decrypt access in production; break-glass access requires an approved incident and is logged via CloudTrail.
+- **Revocation:** disabling a key immediately makes the corresponding data unreadable. Follow the incident process before disabling any key; the data key and backup copies must be considered compromised until re-encrypted.
+- **Cross-account access:** none. Keys are used only within the environment's own AWS account.
+
+### 20.4 Infrastructure Tests Rejecting Unencrypted Storage
+
+The Terraform test suite asserts that production plans never contain unencrypted storage or backups. The tests fail the build (and therefore block `terraform apply`) if any of the following is true:
+
+- An `aws_efs_file_system` in a production environment has `encrypted = false` or no `kms_key_id`
+- An `aws_s3_bucket_server_side_encryption_configuration` for a backup/audit bucket is missing or uses `AES256` instead of `aws:kms`
+- An `aws_cloudwatch_log_group` has no `kms_key_id`
+- An `aws_secretsmanager_secret` has no `kms_key_id`
+- An `aws_ebs_volume` (if ever introduced) has `encrypted = false`
+- A KMS key has `enable_key_rotation = false`
+
+Run the tests locally before opening an infrastructure PR:
+
+```bash
+cd infra/envs/production
+terraform init -backend=false
+terraform test
+# Expected: all encryption assertions pass; any unencrypted resource fails the run
+```
+
+The same assertions run in CI as the `encryption-at-rest` job on every pull request touching `infra/`. A failing encryption test is a merge blocker — do not add an exception without Security team approval recorded in `infra/security-exceptions.md`.
+
+---
+
 ## 13. Multisig Admin Configuration
 
 On-chain admin operations are protected by a multisignature policy. The authoritative record of the signer set, threshold, key custody, and approval procedures lives in [`docs/admin-multisig.md`](./admin-multisig.md) (issue #83).
@@ -1613,6 +1729,7 @@ If a signer key is lost or a custodian is unavailable, follow the recovery proce
 - [Staging Setup](./staging-setup.md) — Staging environment reference
 - [Staging Smoke Tests](./staging-setup.md#smoke-tests) — Release-level smoke-test gate that blocks production promotion
 - [Infra Security Exceptions](../infra/security-exceptions.md) — Documented scan exceptions
+- [Encryption at Rest](#20-encryption-at-rest) — Encryption coverage, KMS key ownership, and verification for every sensitive persistence layer
 - [Stellar Documentation](https://developers.stellar.org/)
 - [AWS ECS Fargate](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/AWS_Fargate.html)
 - [AWS Secrets Manager](https://docs.aws.amazon.com/secretsmanager/)

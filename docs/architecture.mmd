@@ -1,44 +1,99 @@
 %% Architecture diagram for VacciChain
-%% Mermaid flowchart showing services and communication
+%% Mermaid flowchart showing services, communication, and trust boundaries
+%% Trust boundaries are drawn as subgraphs with dashed borders (see classDef boundary).
+%% Reference for the system-wide threat model review (Backlog item 185).
 
 flowchart LR
-    subgraph Client
+    %% ------------------------------------------------------------------
+    %% Trust boundary: Browser / end-user devices (untrusted input)
+    %% ------------------------------------------------------------------
+    subgraph TB_BROWSER["Trust Boundary: Browser / End-User Device"]
         A[Patient Wallet / Freighter]
         B[Issuer Wallet / Freighter]
         C[Third-party Verifier]
-    end
-
-    subgraph Frontend
         FFE[React UI]
     end
 
-    subgraph Backend
+    %% ------------------------------------------------------------------
+    %% Trust boundary: Public API edge (internet-facing)
+    %% ------------------------------------------------------------------
+    subgraph TB_API["Trust Boundary: Public API Edge"]
         BBE[Express API]
+    end
+
+    %% ------------------------------------------------------------------
+    %% Trust boundary: Internal data store
+    %% ------------------------------------------------------------------
+    subgraph TB_DATA["Trust Boundary: Data Store"]
         DB[(Postgres / Audit Log)]
     end
 
-    subgraph PythonService
+    %% ------------------------------------------------------------------
+    %% Trust boundary: Internal analytics service
+    %% ------------------------------------------------------------------
+    subgraph TB_ANALYTICS["Trust Boundary: Analytics Service"]
         PS[FastAPI Analytics]
     end
 
-    subgraph Contracts
+    %% ------------------------------------------------------------------
+    %% Trust boundary: On-chain contract (Soroban)
+    %% ------------------------------------------------------------------
+    subgraph TB_CONTRACT["Trust Boundary: Soroban Contract"]
         SC[Soroban Contract]
     end
 
-    subgraph StellarNetwork
-        SN[Stellar / Horizon]
+    %% ------------------------------------------------------------------
+    %% Trust boundary: External RPC / Stellar network
+    %% ------------------------------------------------------------------
+    subgraph TB_RPC["Trust Boundary: External RPC / Stellar Network"]
+        SN[Stellar / Horizon RPC]
     end
 
-    A -->|Connect / Sign| FFE
-    B -->|Connect / Sign| FFE
-    FFE -->|POST /auth/sep10 / /vaccination/issue| BBE
-    BBE -->|invoke| SC
+    %% ------------------------------------------------------------------
+    %% Trust boundary: CI/CD pipeline
+    %% ------------------------------------------------------------------
+    subgraph TB_CI["Trust Boundary: CI/CD Pipeline"]
+        CI[CI Runner / Build & Deploy]
+    end
+
+    %% ------------------------------------------------------------------
+    %% Trust boundary: AWS hosting environment
+    %% ------------------------------------------------------------------
+    subgraph TB_AWS["Trust Boundary: AWS Hosting"]
+        AWS_LB[Load Balancer / WAF]
+        AWS_APP[App Compute / Containers]
+        AWS_DB[(Managed Postgres)]
+        AWS_SECRETS[Secrets Manager / KMS]
+        AWS_LOGS[CloudWatch Logs]
+    end
+
+    %% ------------------------------------------------------------------
+    %% Data flows (labeled with protocol / trust direction)
+    %% ------------------------------------------------------------------
+    A -->|Connect / Sign (untrusted input)| FFE
+    B -->|Connect / Sign (untrusted input)| FFE
+    FFE -->|HTTPS POST /auth/sep10 / /vaccination/issue| AWS_LB
+    AWS_LB -->|forwarded request| AWS_APP
+    AWS_APP -->|invoke| BBE
+    BBE -->|invoke (signed tx)| SC
     BBE -->|query / store events| DB
+    BBE -->|read secrets| AWS_SECRETS
+    BBE -->|emit logs| AWS_LOGS
+    DB -->|managed backing store| AWS_DB
     SC -->|submit tx| SN
     SN -->|contract state / events| SC
     PS -->|poll / webhook| BBE
-    C -->|GET /verify/:wallet| BBE
+    PS -->|read analytics data| DB
+    C -->|HTTPS GET /verify/:wallet| AWS_LB
     C -->|optional on-chain verification| SN
+    CI -->|build / deploy artifacts| AWS_APP
+    CI -->|inject secrets at deploy| AWS_SECRETS
+    AWS_APP -->|runtime logs| AWS_LOGS
 
+    %% ------------------------------------------------------------------
+    %% Styling
+    %% ------------------------------------------------------------------
     classDef external fill:#f9f,stroke:#333,stroke-width:1px
+    classDef boundary fill:#fff,stroke:#333,stroke-width:2px,stroke-dasharray: 5 5
     class SN,SC external
+    class TB_BROWSER,TB_API,TB_DATA,TB_ANALYTICS,TB_CONTRACT,TB_RPC,TB_CI,TB_AWS boundary

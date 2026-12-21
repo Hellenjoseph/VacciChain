@@ -1,4 +1,11 @@
 // Centralized vaccination record fixtures for backend tests.
+//
+// PRIVACY NOTICE: All data in this file is SYNTHETIC test data. It contains no
+// real patient information, real identifiers, real lot numbers, or real
+// transaction hashes. These fixtures are kept in the test tree and are never
+// loaded by production code, so they are clearly separated from production
+// datasets. Patient addresses must always reference the synthetic wallet
+// fixtures in ./wallets (never real addresses).
 
 const { PATIENT_WALLET, ISSUER_WALLET } = require('./wallets');
 
@@ -10,7 +17,7 @@ module.exports = {
     vaccine_name: 'COVID-19',
     date_administered: '2024-01-15',
     issuer_address: ISSUER_WALLET,
-    lot_number: 'LOT-ABC123',
+    lot_number: 'SYNTH-LOT-0001',
     dose_number: 1,
     dose_series: 'primary',
     tx_hash: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2',
@@ -23,7 +30,7 @@ module.exports = {
     vaccine_name: 'Influenza',
     date_administered: '2023-10-01',
     issuer_address: ISSUER_WALLET,
-    lot_number: 'LOT-FLU999',
+    lot_number: 'SYNTH-LOT-0002',
     dose_number: 1,
     dose_series: 'annual',
     tx_hash: 'b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3',
@@ -165,7 +172,7 @@ module.exports = {
     vaccine_name: 'Smallpox',
     date_administered: '1975-06-30',
     issuer_address: ISSUER_WALLET,
-    lot_number: 'LOT-HIST001',
+    lot_number: 'SYNTH-LOT-0003',
     tx_hash: 'c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4',
   },
 
@@ -176,7 +183,7 @@ module.exports = {
     vaccine_name: 'COVID-19',
     date_administered: '2024-02-29',
     issuer_address: ISSUER_WALLET,
-    lot_number: 'LOT-LEAP001',
+    lot_number: 'SYNTH-LOT-0004',
     tx_hash: 'd4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5',
   },
 

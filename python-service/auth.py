@@ -6,6 +6,7 @@ Supports two auth methods:
   2. Authorization: Bearer <jwt> — validated as an admin JWT (role == 'issuer')
 """
 
+import hmac
 import os
 import jwt
 from fastapi import Header, HTTPException, Security
@@ -38,7 +39,7 @@ def require_analytics_auth(
     # 1. API key check
     if api_key:
         expected = _get_analytics_api_key()
-        if api_key == expected:
+        if hmac.compare_digest(api_key, expected):
             return {"method": "api_key"}
         raise HTTPException(status_code=401, detail="Invalid API key")
 
@@ -60,3 +61,15 @@ def require_analytics_auth(
         return {"method": "jwt", "sub": payload.get("sub")}
 
     raise HTTPException(status_code=401, detail="Authentication required")
+
+
+# Route access policy for the analytics service:
+#   Protected (require_analytics_auth): every /analytics/* route that returns
+#     aggregated or per-issuer data (e.g. /analytics/summary, /analytics/issuers,
+#     /analytics/events). Callers must present either a valid X-API-Key header
+#     matching ANALYTICS_API_KEY or a Bearer JWT with role == 'issuer'.
+#   Public (explicitly excluded): /health, /ready, /docs, /openapi.json and
+#     /redoc — these expose no analytics data and are intentionally unauthenticated.
+# Any new analytics route must be added to the protected set unless it is
+# documented here as public.
+PUBLIC_ROUTE_PATHS = frozenset({"/health", "/ready", "/docs", "/openapi.json", "/redoc"})

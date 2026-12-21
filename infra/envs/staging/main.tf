@@ -176,12 +176,77 @@ variable "trust_proxy_hops" {
   description = "Number of trusted proxy hops in front of the backend (matches ALB topology)."
 }
 
+# Encryption at rest (backlog #188).
+# Staging mirrors production encryption settings so that unencrypted storage
+# configurations are caught before they reach production. Every sensitive
+# persistence layer (database volumes, backups, audit logs, secrets) must be
+# encrypted with a customer-managed KMS key owned by the security team.
+variable "kms_key_arn" {
+  type        = string
+  description = "Customer-managed KMS key ARN used to encrypt all sensitive staging storage (database volumes, backups, audit logs, secrets)."
+  validation {
+    condition     = can(regex("^arn:aws:kms:[a-z0-9-]+:[0-9]{12}:key/[0-9a-f-]{36}$", var.kms_key_arn))
+    error_message = "kms_key_arn must be a valid customer-managed KMS key ARN (arn:aws:kms:<region>:<account>:key/<uuid>)."
+  }
+}
+
+variable "kms_key_owner" {
+  type        = string
+  description = "Team or role that owns the KMS key used for sensitive staging storage."
+  default     = "security"
+  validation {
+    condition     = length(var.kms_key_owner) > 0
+    error_message = "kms_key_owner must be provided and non-empty."
+  }
+}
+
+variable "storage_encryption_enabled" {
+  type        = bool
+  description = "Whether encryption at rest is enabled for all sensitive staging storage. Must remain true; unencrypted storage is rejected."
+  default     = true
+  validation {
+    condition     = var.storage_encryption_enabled == true
+    error_message = "storage_encryption_enabled must be true: unencrypted production/staging storage is not permitted."
+  }
+}
+
+variable "backup_encryption_enabled" {
+  type        = bool
+  description = "Whether backups of sensitive staging storage are encrypted. Must remain true; unencrypted backups are rejected."
+  default     = true
+  validation {
+    condition     = var.backup_encryption_enabled == true
+    error_message = "backup_encryption_enabled must be true: unencrypted backups are not permitted."
+  }
+}
+
+variable "audit_log_encryption_enabled" {
+  type        = bool
+  description = "Whether audit logs are encrypted at rest. Must remain true; unencrypted audit logs are rejected."
+  default     = true
+  validation {
+    condition     = var.audit_log_encryption_enabled == true
+    error_message = "audit_log_encryption_enabled must be true: unencrypted audit logs are not permitted."
+  }
+}
+
 locals {
   env = "staging"
 
   # Derived trust-proxy setting passed to the backend container. A numeric hop
   # count is used rather than a blanket `true` so only the ALB is trusted.
   trust_proxy_setting = tostring(var.trust_proxy_hops)
+
+  # Encryption configuration mirrored from production (backlog #188).
+  # Key ownership: the security team owns the customer-managed KMS key
+  # referenced by var.kms_key_arn; rotation is managed by AWS KMS.
+  encryption = {
+    enabled        = var.storage_encryption_enabled
+    backup_enabled = var.backup_encryption_enabled
+    audit_logs     = var.audit_log_encryption_enabled
+    kms_key_arn    = var.kms_key_arn
+    kms_key_owner  = var.kms_key_owner
+  }
 
   backend_environment = {
     PERSISTENCE_MODE = var.persistence_mode
@@ -197,8 +262,41 @@ module "vpc" {
 }
 
 module "secrets" {
-  source = "../../modules/secrets"
-  name   = "vaccichain-${local.env}"
+  source      = "../../modules/secrets"
+  name        = "vaccichain-${local.env}"
+  kms_key_arn = var.kms_key_arn
+}
+
+# Encrypted audit log bucket (backlog #188). Audit logs are sensitive and must
+# be encrypted at rest with the customer-managed KMS key.
+resource "aws_s3_bucket" "audit_logs" {
+  bucket = "vaccichain-${local.env}-audit-logs-${var.aws_account_id}"
+}
+
+resource "aws_s3_bucket_server_side_encryption_configuration" "audit_logs" {
+  bucket = aws_s3_bucket.audit_logs.id
+  rule {
+    apply_server_side_encryption_by_default {
+      sse_algorithm     = "aws:kms"
+      kms_master_key_id = var.kms_key_arn
+    }
+    bucket_key_enabled = true
+  }
+}
+
+resource "aws_s3_bucket_versioning" "audit_logs" {
+  bucket = aws_s3_bucket.audit_logs.id
+  versioning_configuration {
+    status = "Enabled"
+  }
+}
+
+resource "aws_s3_bucket_public_access_block" "audit_logs" {
+  bucket                  = aws_s3_bucket.audit_logs.id
+  block_public_acls       = true
+  block_public_policy     = true
+  ignore_public_acls      = true
+  restrict_public_buckets = true
 }
 
 # Private service discovery namespace for internal service-to-service routing.
@@ -284,6 +382,12 @@ module "ecs" {
   # Persistence and trust-proxy configuration for the staging topology.
   backend_environment = local.backend_environment
   trust_proxy_hops    = var.trust_proxy_hops
+
+  # Encryption at rest for database volumes, backups, and audit logs.
+  kms_key_arn                = var.kms_key_arn
+  storage_encryption_enabled = var.storage_encryption_enabled
+  backup_encryption_enabled  = var.backup_encryption_enabled
+  audit_log_encryption       = var.audit_log_encryption_enabled
 }
 
 output "alb_dns_name" { value = module.ecs.alb_dns_name }
@@ -291,3 +395,13 @@ output "alb_dns_name" { value = module.ecs.alb_dns_name }
 output "persistence_mode" { value = var.persistence_mode }
 
 output "trust_proxy_hops" { value = var.trust_proxy_hops }
+
+output "encryption_config" {
+  description = "Encryption-at-rest configuration and key ownership for sensitive staging storage."
+  value       = local.encryption
+}
+
+output "audit_log_bucket" {
+  description = "Encrypted S3 bucket holding staging audit logs."
+  value       = aws_s3_bucket.audit_logs.bucket
+}

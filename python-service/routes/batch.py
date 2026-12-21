@@ -26,6 +26,10 @@ BATCH_MAX_SIZE = _env_int("BATCH_MAX_SIZE", 100, 1, 100)
 BATCH_CONCURRENCY = _env_int("BATCH_CONCURRENCY", 5, 1, 20)
 
 
+# Access policy (see docs/analytics-access-policy.md): this batch route is
+# intentionally public, mirroring the public `/verify/:wallet` endpoint. It only
+# returns per-wallet vaccination status and never exposes protected analytics
+# data, so no service authentication is required here.
 @router.post(
     "/verify",
     response_model=BatchVerifyResponse,
@@ -36,7 +40,9 @@ BATCH_CONCURRENCY = _env_int("BATCH_CONCURRENCY", 5, 1, 20)
         "- Each address must be a valid Stellar public key starting with `G`.\n"
         "- Wallets that cannot be reached are returned with an `error` field instead of "
         "`vaccinated`/`record_count`.\n\n"
-        "**Auth:** No authentication required — mirrors the public `/verify/:wallet` endpoint."
+        "**Auth:** No authentication required — mirrors the public `/verify/:wallet` endpoint. "
+        "This route is intentionally public per the documented access policy and returns no "
+        "protected analytics data."
     ),
     responses={
         400: {"description": "Request contains more than 100 wallets"},
@@ -63,7 +69,8 @@ async def batch_verify(request: Request, body: BatchVerifyRequest):
 
     Note:
         - Maximum 100 wallets per request
-        - No authentication required
+        - No authentication required (intentionally public per the access policy;
+          only per-wallet verification status is returned, never analytics data)
         - Individual wallet lookup failures do not fail the entire request
     """
     if len(body.wallets) > BATCH_MAX_SIZE:

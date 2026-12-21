@@ -1,4 +1,14 @@
 // Centralized vaccination record fixtures for frontend tests.
+//
+// Synthetic-data policy (see docs/test-data-policy.md):
+// - Every value in this file is fabricated for tests. Do not paste real
+//   patient information, real wallet addresses, real transaction hashes,
+//   or credentials of any kind into these fixtures.
+// - Identifiers use obvious placeholder shapes (e.g. `token-001`,
+//   `synthetic-tx-...`) so they can never be mistaken for production data.
+// - Fixtures are immutable inputs; tests that mutate them must reset or
+//   rebuild them via the helpers in `./cleanup` so no state leaks between
+//   runs.
 
 import { PATIENT_WALLET, ISSUER_WALLET } from './wallets';
 
@@ -8,7 +18,7 @@ export const RECORD_COVID = {
   vaccine_name: 'COVID-19',
   date_administered: '2024-01-15',
   issuer: ISSUER_WALLET,
-  tx_hash: 'a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2',
+  tx_hash: 'synthetic-tx-0001',
 };
 
 // Happy path: a second record (different vaccine)
@@ -17,7 +27,7 @@ export const RECORD_FLU = {
   vaccine_name: 'Influenza',
   date_administered: '2023-10-01',
   issuer: ISSUER_WALLET,
-  tx_hash: 'b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3',
+  tx_hash: 'synthetic-tx-0002',
 };
 
 // Edge case: record with dose series info
